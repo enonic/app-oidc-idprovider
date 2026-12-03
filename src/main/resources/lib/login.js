@@ -23,7 +23,7 @@ function login(token, tokenClaims, isAutoLogin) {
     if (!user) {
         if (!isAutoLogin || idProviderConfig.autoLogin.createUser) {
             if (isAutoLogin) {
-                claims = resolveClaims(idProviderConfig, token, tokenClaims);
+                claims = resolveClaims(idProviderConfig, token, tokenClaims, true);
             }
             doCreateUser(idProviderConfig, claims, userName, isAutoLogin);
             wasUserCreated = true;
@@ -204,18 +204,18 @@ function syncGroups(idProviderConfig, principalKey, claims, tokenClaims, isAutoL
     contextLib.runAsSu(() => groupSync.applyGroups(idProviderConfig, principalKey, desired));
 }
 
-function resolveClaims(idProviderConfig, accessToken, tokenClaims) {
+function resolveClaims(idProviderConfig, accessToken, tokenClaims, isAutoLogin) {
     const claims = {
         userinfo: tokenClaims
     };
 
     if (idProviderConfig.userinfoUrl && idProviderConfig.useUserinfo) {
-        const userinfoClaims = oidcLib.requestOAuth2({
-            url: idProviderConfig.userinfoUrl,
-            accessToken: accessToken,
-        });
+        const userinfoClaims = requestUserinfo(idProviderConfig, accessToken, isAutoLogin);
 
         if (tokenClaims.sub !== userinfoClaims.sub) {
+            if (isAutoLogin) {
+                throwAutoLoginFailedError(`Auto login failed. Invalid sub in user info : ${userinfoClaims.sub}`);
+            }
             throw `Invalid sub in user info : ${userinfoClaims.sub}`;
         }
 
@@ -232,6 +232,29 @@ function resolveClaims(idProviderConfig, accessToken, tokenClaims) {
     });
 
     return claims;
+}
+
+function requestUserinfo(idProviderConfig, accessToken, isAutoLogin) {
+    const params = {
+        url: idProviderConfig.userinfoUrl,
+        accessToken: accessToken,
+    };
+    if (!isAutoLogin) {
+        return oidcLib.requestOAuth2(params);
+    }
+
+    // A bearer token the provider does not accept at its userinfo endpoint (an access token issued
+    // without the openid scope, say) refuses the auto login instead of failing the request.
+    let userinfoClaims;
+    try {
+        userinfoClaims = oidcLib.requestOAuth2(params);
+    } catch (e) {
+        throwAutoLoginFailedError(`Auto login failed. User info request failed: ${e}`);
+    }
+    if (userinfoClaims == null || typeof userinfoClaims !== 'object') {
+        throwAutoLoginFailedError('Auto login failed. User info response is not an object');
+    }
+    return userinfoClaims;
 }
 
 function throwAutoLoginFailedError(message) {
