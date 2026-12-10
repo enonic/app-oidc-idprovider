@@ -43,7 +43,9 @@ public class PortalRequestBeanTest
 {
     private static final String FLOW_MAP = "com.enonic.app.oidcidprovider.flow";
 
-    private static final String BROWSER_KEY = "com.enonic.app.oidcidprovider.browser";
+    private static final String BROWSERS_KEY = "com.enonic.app.oidcidprovider.browsers";
+
+    private static int sessionIds;
 
     /**
      * The shared map, as all nodes see it.
@@ -72,6 +74,8 @@ public class PortalRequestBeanTest
          * The session's attributes; null while the request has no session.
          */
         Map<String, Object> sessionAttributes;
+
+        String sessionId;
 
         final PortalRequest portalRequest = new PortalRequest();
 
@@ -132,10 +136,12 @@ public class PortalRequestBeanTest
                     return null;
                 }
                 sessionAttributes = new HashMap<>();
+                sessionId = "session-" + ++sessionIds;
             }
             return (HttpSession) Proxy.newProxyInstance( getClass().getClassLoader(), new Class<?>[]{HttpSession.class},
                                                          ( proxy, method, args ) -> switch ( method.getName() )
                                                          {
+                                                             case "getId" -> sessionId;
                                                              case "getAttribute" -> sessionAttributes.get( (String) args[0] );
                                                              case "setAttribute" -> sessionAttributes.put( (String) args[0], args[1] );
                                                              case "removeAttribute" -> sessionAttributes.remove( (String) args[0] );
@@ -144,11 +150,21 @@ public class PortalRequestBeanTest
         }
 
         /**
-         * The session as the store replicates it to this node, or as XP copies it into a renewed one.
+         * The session as the replicated store hands it to this node: the other node's last snapshot.
          */
         void sessionFrom( final Node other )
         {
             sessionAttributes = new HashMap<>( other.sessionAttributes );
+            sessionId = other.sessionId;
+        }
+
+        /**
+         * The session as XP renews it at login: a new id, the attributes copied over.
+         */
+        void renewSession()
+        {
+            sessionAttributes = new HashMap<>( sessionAttributes );
+            sessionId = "session-" + ++sessionIds;
         }
 
         void storeContext( final String state )
@@ -323,7 +339,7 @@ public class PortalRequestBeanTest
         final WebException e = node.removeContextFails( "state1" );
 
         assertEquals( HttpStatus.CONFLICT, e.getStatus() );
-        assertEquals( "Invalid authentication flow", e.getMessage() );
+        assertEquals( "Invalid state parameter", e.getMessage() );
     }
 
     @Test
@@ -343,18 +359,50 @@ public class PortalRequestBeanTest
     }
 
     @Test
-    public void theBrowserIsNamedOnceAndTheNameSurvivesTheSessionRenewalOfAnotherTabsLogin()
+    public void startingAFlowWritesNothingToTheSession()
     {
         node.storeContext( "state1" );
-        final Object name = node.sessionAttributes.get( BROWSER_KEY );
+
+        assertEquals( Set.of(), node.sessionAttributes.keySet() );
+    }
+
+    @Test
+    public void theOtherTabCompletesAfterTheLoginOfTheFirstRenewedTheSessionId()
+    {
+        node.storeContext( "state1" );
         node.storeContext( "state2" );
 
-        assertNotNull( name );
-        assertEquals( name, node.sessionAttributes.get( BROWSER_KEY ) );
+        node.removeContext( "state1" );
+        node.renewSession();
 
-        final Node renewed = new Node();
-        renewed.sessionFrom( node );
-        assertEquals( "nonce-state2", renewed.removeContext( "state2" ).get( "nonce" ) );
+        assertEquals( "nonce-state2", node.removeContext( "state2" ).get( "nonce" ) );
+    }
+
+    @Test
+    public void theRenewedSessionCompletesTheOtherTabOnAnyNode()
+    {
+        node.storeContext( "state1" );
+        node.storeContext( "state2" );
+        node.removeContext( "state1" );
+        node.renewSession();
+        final Node other = new Node();
+        other.sessionFrom( node );
+
+        assertEquals( "nonce-state2", other.removeContext( "state2" ).get( "nonce" ) );
+    }
+
+    @Test
+    public void aFlowStartedAfterARenewalCompletesAfterTheNextOne()
+    {
+        node.storeContext( "state1" );
+        node.removeContext( "state1" );
+        node.renewSession();
+        node.storeContext( "state2" );
+        node.storeContext( "state3" );
+        node.removeContext( "state2" );
+        node.renewSession();
+
+        assertEquals( "nonce-state3", node.removeContext( "state3" ).get( "nonce" ) );
     }
 
     @Test
@@ -422,6 +470,25 @@ public class PortalRequestBeanTest
     }
 
     @Test
+    public void overlappingStartsOnTwoNodesBeforeAnySnapshotIsPersistedBothComplete()
+    {
+        final Node nodeA = node;
+        final Node nodeB = new Node();
+        nodeA.session( true );
+        nodeB.sessionFrom( nodeA );
+
+        // Both nodes read the session before either wrote to it.
+        nodeA.storeContext( "state1" );
+        nodeB.storeContext( "state2" );
+
+        // The store persists one snapshot, B's; A's is overwritten.
+        nodeA.sessionFrom( nodeB );
+
+        assertEquals( "nonce-state1", nodeB.removeContext( "state1" ).get( "nonce" ) );
+        assertEquals( "nonce-state2", nodeA.removeContext( "state2" ).get( "nonce" ) );
+    }
+
+    @Test
     public void overlappingStartsOnTwoNodesBothComplete()
         throws Exception
     {
@@ -455,8 +522,28 @@ public class PortalRequestBeanTest
         }
 
         assertEquals( Set.of( "state1", "state2" ), flows.map.keySet() );
-        assertEquals( "nonce-state1", nodeA.removeContext( "state1" ).get( "nonce" ) );
-        assertEquals( "nonce-state2", nodeB.removeContext( "state2" ).get( "nonce" ) );
+        nodeA.sessionFrom( nodeB );
+        assertEquals( "nonce-state1", nodeB.removeContext( "state1" ).get( "nonce" ) );
+        assertEquals( "nonce-state2", nodeA.removeContext( "state2" ).get( "nonce" ) );
+    }
+
+    @Test
+    public void concurrentCallbacksRememberTheSameNameSoEitherSnapshotServesTheNextTab()
+    {
+        final Node nodeA = node;
+        final Node nodeB = new Node();
+        nodeA.storeContext( "state1" );
+        nodeA.storeContext( "state2" );
+        nodeA.storeContext( "state3" );
+        nodeB.sessionFrom( nodeA );
+
+        nodeA.removeContext( "state1" );
+        nodeB.removeContext( "state2" );
+
+        assertEquals( nodeA.sessionAttributes.get( BROWSERS_KEY ), nodeB.sessionAttributes.get( BROWSERS_KEY ) );
+        nodeA.renewSession();
+        nodeB.sessionFrom( nodeA );
+        assertEquals( "nonce-state3", nodeB.removeContext( "state3" ).get( "nonce" ) );
     }
 
     private static boolean taken( final Node node, final String state )

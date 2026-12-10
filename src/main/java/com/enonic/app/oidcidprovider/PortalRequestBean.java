@@ -1,15 +1,15 @@
 package com.enonic.app.oidcidprovider;
 
-import java.security.SecureRandom;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Base64;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import java.util.concurrent.locks.Lock;
-import java.util.concurrent.locks.ReentrantLock;
+import java.util.LinkedHashSet;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
@@ -42,17 +42,9 @@ public class PortalRequestBean
 
     private static final String CREATED_AT = "createdAt";
 
-    private static final SecureRandom RANDOM = new SecureRandom();
-
-    /**
-     * Serialises the naming of a browser within one JVM, so that two tabs that start at once on the
-     * same node get the same name.
-     */
-    private static final Lock LOCK = new ReentrantLock();
-
     private String flowMapName;
 
-    private String browserSessionKey;
+    private String browsersSessionKey;
 
     private String idTokenSessionKey;
 
@@ -99,12 +91,7 @@ public class PortalRequestBean
             throw new WebException( HttpStatus.UNAUTHORIZED, "No session" );
         }
 
-        final String browser = (String) session.getAttribute( browserSessionKey );
-
-        if ( browser == null )
-        {
-            throw new WebException( HttpStatus.CONFLICT, "Invalid authentication flow" );
-        }
+        final Set<String> browsers = browserNames( session );
 
         final SharedMap<String, Map<String, Object>> flows = flows();
         final Map<String, Object> current = flows.get( state );
@@ -121,7 +108,7 @@ public class PortalRequestBean
             {
                 return null;
             }
-            if ( !browser.equals( flow.get( BROWSER ) ) )
+            if ( !browsers.contains( flow.get( BROWSER ) ) )
             {
                 // Another browser's flow: not ours to take, and not ours to drop.
                 return flow;
@@ -135,7 +122,10 @@ public class PortalRequestBean
             throw new WebException( HttpStatus.CONFLICT, "Invalid state parameter" );
         }
 
-        final Context context = Context.fromMap( taken.get( 0 ) );
+        final Map<String, Object> flow = taken.get( 0 );
+        rememberBrowser( session, (String) flow.get( BROWSER ) );
+
+        final Context context = Context.fromMap( flow );
 
         if ( !state.equals( context.getState() ) )
         {
@@ -169,29 +159,58 @@ public class PortalRequestBean
     }
 
     /**
-     * The name this browser is known by, made when it starts its first flow and kept in its session.
-     * XP copies session attributes over when it renews the session id at login, so the name outlives
-     * the login of another tab.
+     * The name a flow binds to: a digest of the session id, so that every node names the browser the
+     * same without writing to the session, and two tabs that start at once, on any nodes, bind their
+     * flows to one name. The id itself stays out of the shared map.
      */
-    private String browserName( final HttpSession session )
+    private static String browserName( final HttpSession session )
     {
-        LOCK.lock();
         try
         {
-            String name = (String) session.getAttribute( browserSessionKey );
-            if ( name == null )
-            {
-                final byte[] bytes = new byte[32];
-                RANDOM.nextBytes( bytes );
-                name = Base64.getUrlEncoder().withoutPadding().encodeToString( bytes );
-                session.setAttribute( browserSessionKey, name );
-            }
-            return name;
+            final byte[] digest = MessageDigest.getInstance( "SHA-256" ).digest( session.getId().getBytes( StandardCharsets.UTF_8 ) );
+            return Base64.getUrlEncoder().withoutPadding().encodeToString( digest );
         }
-        finally
+        catch ( NoSuchAlgorithmException e )
         {
-            LOCK.unlock();
+            throw new IllegalStateException( e );
         }
+    }
+
+    /**
+     * The names this browser goes by: the one of the session it has now, and those it had before XP
+     * renewed the session id at a login, see {@link #rememberBrowser}.
+     */
+    @SuppressWarnings("unchecked")
+    private Set<String> browserNames( final HttpSession session )
+    {
+        final Set<String> names = new LinkedHashSet<>();
+        final List<String> remembered = (List<String>) session.getAttribute( browsersSessionKey );
+        if ( remembered != null )
+        {
+            names.addAll( remembered );
+        }
+        names.add( browserName( session ) );
+        return names;
+    }
+
+    /**
+     * Keeps the name a flow was bound to in the session, before the login that follows renews the
+     * session id. XP copies session attributes into the renewed session, so the flows of the user's
+     * other tabs, bound to the old name, still complete. Concurrent callbacks remember the same name,
+     * so the replicated store may order their writes as it likes. A new name comes only with a new
+     * session id, that is one per login the session goes through, so the list stays short.
+     */
+    @SuppressWarnings("unchecked")
+    private void rememberBrowser( final HttpSession session, final String name )
+    {
+        final List<String> remembered = (List<String>) session.getAttribute( browsersSessionKey );
+        if ( remembered != null && remembered.contains( name ) )
+        {
+            return;
+        }
+        final List<String> names = remembered == null ? new ArrayList<>() : new ArrayList<>( remembered );
+        names.add( name );
+        session.setAttribute( browsersSessionKey, names );
     }
 
     public void storeIdToken( final String idToken )
@@ -281,7 +300,7 @@ public class PortalRequestBean
     public void initialize( final BeanContext context )
     {
         this.flowMapName = context.getApplicationKey() + ".flow";
-        this.browserSessionKey = context.getApplicationKey() + ".browser";
+        this.browsersSessionKey = context.getApplicationKey() + ".browsers";
         this.idTokenSessionKey = context.getApplicationKey() + ".idtoken";
         this.autoLoginAttr = context.getApplicationKey() + ".autoLoginFailed";
         this.portalRequest = context.getBinding( PortalRequest.class ).get();
