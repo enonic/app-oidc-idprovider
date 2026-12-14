@@ -845,7 +845,7 @@ Groups referenced by the mapping are created automatically when the application 
 <i class="fa icon-note" title="Note"></i>
 </td>
 <td class="content">
-Microsoft Entra emits a "groups overage" indirection instead of the group list for users in more than 200 groups. Resolving it requires a Graph API call and is not handled by this app; such tokens result in no group changes.
+Microsoft Entra emits a "groups overage" indirection instead of the group list for users in more than 200 groups (<code>_claim_names</code> naming the claim, or <code>hasgroups</code>). Resolving it requires a Graph API call and is not handled by this app; such tokens result in no group changes, in <code>sync</code> mode too. The same holds for a claim whose value is neither a list nor a string. A token that leaves the claim out without such an indirection counts as no groups.
 </td>
 </tr>
 </table>
@@ -1164,7 +1164,7 @@ idprovider.&lt;name&gt;.endSession.additionalParameters.0.value=(string, require
 </div>
 <div id="footer">
 <div id="footer-text">
-Last updated 2026-12-14 14:46:17 UTC
+Last updated 2026-12-14 14:49:19 UTC
 </div>
 </div>
 </body>
